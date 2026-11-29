@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "DyAux"
+type: software
+abstract: "Design two-member microbial communities held together by auxotrophies, then find the genetic changes that raise their production of a target chemical."
+authors:
+  - name: "Computational Systems Biology Lab, IIT Madras"
+repository-code: "https://github.com/RamanLab/DyAux"
+url: "https://ramanlab.github.io/software/dyaux/"
+license: MIT
+
