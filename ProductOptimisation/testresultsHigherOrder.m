@@ -1,7 +1,7 @@
 %Uses fastFVA to test the effect of mixture of amplification/deletion of any target on
 %the flux of specific products and biomass
 
-function [Result]=testresultsHigherOrder(model,pairedModelInfo,options,AmpTargetsAll,KoTargetsAll,intrvSize,SampleSize)
+function [Result,runInfo]=testresultsHigherOrder(model,pairedModelInfo,options,AmpTargetsAll,KoTargetsAll,intrvSize,SampleSize,rngState)
 
 %%%% input and output parameters
 %model: the GSMM with appropriate medium bounds applied
@@ -12,24 +12,58 @@ function [Result]=testresultsHigherOrder(model,pairedModelInfo,options,AmpTarget
 %Result: array of intervention, min and max mutant flux of products,mutant
 %biomass flux, wild-type product fluxes
 
+% rngState (optional): a state saved from an earlier run, to reproduce it exactly
+
+% restore a saved state, or start a fresh unpredictable one
+if nargin >= 8 && ~isempty(rngState)
+    rng(rngState);
+else
+    rng('shuffle');
+end
+
+runInfo.rngState     = rng;
+runInfo.matlabVersion = version;
+runInfo.intrvSize = intrvSize;  runInfo.SampleSize = SampleSize;
+runInfo.targets = {AmpTargetsAll, KoTargetsAll};
+solverToleranceReset = applySolverTolerance(options);     % added: also covers the static solves used for the amplification levels
+
+drawStream = RandStream('mt19937ar');
+drawStream.State = runInfo.rngState.State;      % the saved state fixes the sampling, whatever the dynamic runs consume
+
+% added: the scoring uses the batch FVA amounts, so the FVA must not be switched off
+if isfield(options,'runProductFVA') && ~options.runProductFVA
+    error('testresultsHigherOrder:needsFVA','options.runProductFVA must be true: the scoring uses the batch FVA amounts.');
+end
+
 [Intervention,invType]= deal({});
-[prdtMin,prdtMax,prdtMaxDiff,prdtMinDiff,biomass1,biomass2,abundance] = deal([]);
+[prdtMin,prdtMax,prdtMaxDiff,prdtMinDiff,totPrdtConc,totPrdtBatchConc,biomass1,biomass2,abundance] = deal([]);   % changed: totPrdtBatchConc added
 MaxSize = 100; %Maximum target combinations to be assessed
 
 %wild type FBA solutions
 CommunityResultRaw = dFBAComFSEOF(model,options);
 CommunityResultWT = compileComFSEOF(model,pairedModelInfo,options,CommunityResultRaw);
-MinMetWT = CommunityResultWT.totPrdtMinConc;
-MaxMetWT = CommunityResultWT.totPrdtMaxConc;
+% added: a rejected community is returned as {} and cannot be used as the reference
+if ~(isstruct(CommunityResultWT) && isfield(CommunityResultWT,'totPrdtBatchMaxConc'))
+    error('testresultsHigherOrder:wildTypeRejected','The wild type was rejected by compileComFSEOF (no stationary phase, or a species below the cutoff), so the interventions cannot be compared with it.');
+end
+% added: wild-type reference for the report; columns are batch min (obligatory), realised amount, batch max (capacity)
+runInfo.wildTypeBatch = [CommunityResultWT.totPrdtBatchMinConc, CommunityResultWT.totPrdtBatchConc, CommunityResultWT.totPrdtBatchMaxConc];
+
+% changed: scoring uses the batch amounts (summed over the whole run), not the mean of the last five per-step amounts
+MinMetWT = CommunityResultWT.totPrdtBatchMinConc;
+MaxMetWT = CommunityResultWT.totPrdtBatchMaxConc;
+% added: smallest batch amount (mmol/L) for an intervention to count. 0.01 is the old value, set for per-step amounts
+batchThreshold = 0.01;
+minTolerance = 1e-5;
 
 %% Amp + KO
 if intrvSize == 2
     inv=0; temp=0; stopLoop = false;
     %choose random targets
-    randomIndices = randperm(size(AmpTargetsAll, 1));
+    randomIndices = randperm(drawStream, size(AmpTargetsAll, 1));
     AmpTargets = AmpTargetsAll(randomIndices, :);
     
-    randomIndices = randperm(size(KoTargetsAll, 1));
+    randomIndices = randperm(drawStream, size(KoTargetsAll, 1));
     KoTargets = KoTargetsAll(randomIndices, :);
     
     for i=1:length(AmpTargets)
@@ -68,27 +102,32 @@ if intrvSize == 2
                 biomass1(inv) = TestResult.biomass(1);
                 biomass2(inv) = TestResult.biomass(2);
                 abundance{inv} = TestResult.abundance;
-                prdtMin(inv) = TestResult.totPrdtMinConc;
-                prdtMax(inv) = TestResult.totPrdtMaxConc;
-                prdtMaxDiff(inv) = TestResult.totPrdtMaxConc - MaxMetWT;
-                prdtMinDiff(inv) = TestResult.totPrdtMinConc - MinMetWT;
+                prdtMin(inv) = TestResult.totPrdtBatchMinConc;                       % changed: batch obligatory amount
+                prdtMax(inv) = TestResult.totPrdtBatchMaxConc;                       % changed: batch capacity
+                totPrdtConc(inv) = TestResult.totPrdtConc;
+                totPrdtBatchConc(inv) = TestResult.totPrdtBatchConc;                 % added: realised amount over the batch
+                prdtMaxDiff(inv) = TestResult.totPrdtBatchMaxConc - MaxMetWT;        % changed
+                prdtMinDiff(inv) = TestResult.totPrdtBatchMinConc - MinMetWT;        % changed
                 Intervention{inv} = [AmpTargets(i),KoTargets(j)];
                 invType(inv) = {'AK'};
                 
                 
-                condMax = (prdtMax(inv) > 0.01) && (prdtMax(inv) > MaxMetWT + 0.05*abs(MaxMetWT));
-                condMin = (prdtMin(inv) > 0.01) && (prdtMin(inv) > MinMetWT + 0.05*abs(MinMetWT));
+                condMax = (prdtMax(inv) > batchThreshold) && (prdtMax(inv) > MaxMetWT + 0.05*abs(MaxMetWT));   % changed: threshold is now a named variable
+                condMin = (prdtMin(inv) > batchThreshold) && (prdtMin(inv) > MinMetWT + 0.05*abs(MinMetWT));
                 condAbd = all(abundance{inv} > (options.abdCutoff/100));
+                condNoConsumption = prdtMin(inv) >= -minTolerance;     
                 
-                if (condMax || condMin) && condAbd
+                if (condMax || condMin) && condAbd && condNoConsumption
                     temp=temp+1;
                     Result.Intervention(temp) = Intervention(inv);
                     
-                    Result.prdtMin(temp)=prdtMin(inv);
-                    Result.prdtMax(temp)=prdtMax(inv);
+                    Result.prdtMin(temp)=prdtMin(inv);                 % batch obligatory amount (sum of the per-step FVA minima)
+                    Result.prdtMax(temp)=prdtMax(inv);                 % batch capacity (sum of the per-step FVA maxima)
                     
                     Result.prdtMaxDiff(temp) = prdtMaxDiff(inv);
                     Result.prdtMinDiff(temp) = prdtMinDiff(inv);
+                    Result.totPrdtConc(temp) = totPrdtConc(inv);
+                    Result.totPrdtBatchConc(temp) = totPrdtBatchConc(inv);   % added: realised amount accumulated over the batch
                     
                     Result.mutantBiomass1(temp) = biomass1(inv);
                     Result.mutantBiomass2(temp) = biomass2(inv);
@@ -117,17 +156,16 @@ if intrvSize == 2
     
     if exist('Result','var')
     else
-        Result = struct('Intervention', [], 'prdtMax', [], 'prdtMaxDiff', [],'prdtMin', [],'prdtMinDiff', [],'mutantBiomass1', [], 'mutantBiomass2', [], 'mutantAbundance', [],'invTypeMax', [],'RawAbd', [],'RawPrdt', [],'RawBm', []);
+        Result = struct('Intervention', [], 'prdtMax', [], 'prdtMaxDiff', [],'prdtMin', [],'prdtMinDiff', [],'totPrdtConc',[],'totPrdtBatchConc',[],'mutantBiomass1', [], 'mutantBiomass2', [], 'mutantAbundance', [],'invTypeMax', [],'RawAbd', [],'RawPrdt', [],'RawBm', []);   % changed: totPrdtConc and totPrdtBatchConc added
     end
     
 elseif intrvSize == 3
     %% AMP + KO + KO
-    inv=0;stopLoop = false; temp=0;
-    
-    randomIndices = randperm(size(AmpTargetsAll, 1));
+    inv=0; stopLoop = false; temp=0; nSize=0;
+    randomIndices = randperm(drawStream, size(AmpTargetsAll, 1));
     AmpTargets = AmpTargetsAll(randomIndices, :);
     
-    randomIndices = randperm(size(KoTargetsAll, 1));
+    randomIndices = randperm(drawStream, size(KoTargetsAll, 1));
     KoTargets = KoTargetsAll(randomIndices, :);
     
     for i=1:length(AmpTargets)
@@ -166,24 +204,29 @@ elseif intrvSize == 3
                 biomass1(inv) = TestResult.biomass(1);
                 biomass2(inv) = TestResult.biomass(2);
                 abundance{inv} = TestResult.abundance;
-                prdtMin(inv) = TestResult.totPrdtMinConc;
-                prdtMax(inv) = TestResult.totPrdtMaxConc;
-                prdtMaxDiff(inv) = TestResult.totPrdtMaxConc - MaxMetWT;
-                prdtMinDiff(inv) = TestResult.totPrdtMinConc - MinMetWT;
+                prdtMin(inv) = TestResult.totPrdtBatchMinConc;                       % changed: batch obligatory amount
+                prdtMax(inv) = TestResult.totPrdtBatchMaxConc;                       % changed: batch capacity
+                totPrdtConc(inv) = TestResult.totPrdtConc;
+                totPrdtBatchConc(inv) = TestResult.totPrdtBatchConc;                 % added: realised amount over the batch
+                prdtMaxDiff(inv) = TestResult.totPrdtBatchMaxConc - MaxMetWT;        % changed
+                prdtMinDiff(inv) = TestResult.totPrdtBatchMinConc - MinMetWT;        % changed
                 Intervention{inv} = [AmpTargets(i),KoTargets(j),KoTargets(j+1)];
                 invType(inv) = {'AKK'};
                 
-                condMax = (prdtMax(inv) > 0.01) && (prdtMax(inv) > MaxMetWT + 0.05*abs(MaxMetWT));
-                condMin = (prdtMin(inv) > 0.01) && (prdtMin(inv) > MinMetWT + 0.05*abs(MinMetWT));
+                condMax = (prdtMax(inv) > batchThreshold) && (prdtMax(inv) > MaxMetWT + 0.05*abs(MaxMetWT));   % changed: threshold is now a named variable
+                condMin = (prdtMin(inv) > batchThreshold) && (prdtMin(inv) > MinMetWT + 0.05*abs(MinMetWT));
                 condAbd = all(abundance{inv} > (options.abdCutoff/100));
+                condNoConsumption = prdtMin(inv) >= -minTolerance;  
                 
-                if (condMax || condMin) && condAbd
-                    temp=temp+1;
+                if (condMax || condMin) && condAbd && condNoConsumption
+                    temp=temp+1; nSize=nSize+1;
                     Result.Intervention(temp) = Intervention(inv);
                     Result.prdtMin(temp)=prdtMin(inv);
                     Result.prdtMax(temp)=prdtMax(inv);
                     Result.prdtMaxDiff(temp) = prdtMaxDiff(inv);
                     Result.prdtMinDiff(temp) = prdtMinDiff(inv);
+                    Result.totPrdtConc(temp) = totPrdtConc(inv);
+                    Result.totPrdtBatchConc(temp) = totPrdtBatchConc(inv);   % added
                     Result.mutantBiomass1(temp) = biomass1(inv);
                     Result.mutantBiomass2(temp) = biomass2(inv);
                     Result.mutantAbundance(temp) = abundance(inv);
@@ -194,7 +237,7 @@ elseif intrvSize == 3
                 end
                 clearAllMemoizedCaches
             end
-            if temp >= SampleSize
+            if nSize >= SampleSize
                 stopLoop = true;
                 break;
             elseif inv >= MaxSize
@@ -208,7 +251,7 @@ elseif intrvSize == 3
     end
     
     %% AMP + AMP + KO
-    stopLoop = false;
+    stopLoop = false; nSize = 0; inv = 0;
     for i=1:length(AmpTargets)-1
         modeltest=model; count =1;
         
@@ -266,25 +309,30 @@ elseif intrvSize == 3
                 biomass1(inv) = TestResult.biomass(1);
                 biomass2(inv) = TestResult.biomass(2);
                 abundance{inv} = TestResult.abundance;
-                prdtMin(inv) = TestResult.totPrdtMinConc;
-                prdtMax(inv) = TestResult.totPrdtMaxConc;
-                prdtMaxDiff(inv) = TestResult.totPrdtMaxConc - MaxMetWT;
-                prdtMinDiff(inv) = TestResult.totPrdtMinConc - MinMetWT;
+                prdtMin(inv) = TestResult.totPrdtBatchMinConc;                       % changed: batch obligatory amount
+                prdtMax(inv) = TestResult.totPrdtBatchMaxConc;                       % changed: batch capacity
+                prdtMaxDiff(inv) = TestResult.totPrdtBatchMaxConc - MaxMetWT;        % changed
+                prdtMinDiff(inv) = TestResult.totPrdtBatchMinConc - MinMetWT;        % changed
+                totPrdtConc(inv) = TestResult.totPrdtConc;
+                totPrdtBatchConc(inv) = TestResult.totPrdtBatchConc;                 % added: realised amount over the batch
                 
                 Intervention{inv} = [AmpTargets(i),AmpTargets(i+1),KoTargets(j)];
                 invType(inv) = {'AAK'};
                 
-                condMax = (prdtMax(inv) > 0.01) && (prdtMax(inv) > MaxMetWT + 0.05*abs(MaxMetWT));
-                condMin = (prdtMin(inv) > 0.01) && (prdtMin(inv) > MinMetWT + 0.05*abs(MinMetWT));
+                condMax = (prdtMax(inv) > batchThreshold) && (prdtMax(inv) > MaxMetWT + 0.05*abs(MaxMetWT));   % changed: threshold is now a named variable
+                condMin = (prdtMin(inv) > batchThreshold) && (prdtMin(inv) > MinMetWT + 0.05*abs(MinMetWT));
                 condAbd = all(abundance{inv} > (options.abdCutoff/100));
+                condNoConsumption = prdtMin(inv) >= -minTolerance;  
                 
-                if (condMax || condMin) && condAbd
-                    temp=temp+1;
+                if (condMax || condMin) && condAbd && condNoConsumption
+                    temp=temp+1; nSize=nSize+1;
                     Result.Intervention(temp) = Intervention(inv);
                     Result.prdtMin(temp)=prdtMin(inv);
                     Result.prdtMax(temp)=prdtMax(inv);
                     Result.prdtMaxDiff(temp) = prdtMaxDiff(inv);
                     Result.prdtMinDiff(temp) = prdtMinDiff(inv);
+                    Result.totPrdtConc(temp) = totPrdtConc(inv);
+                    Result.totPrdtBatchConc(temp) = totPrdtBatchConc(inv);   % added
                     Result.mutantBiomass1(temp) = biomass1(inv);
                     Result.mutantBiomass2(temp) = biomass2(inv);
                     Result.mutantAbundance(temp) = abundance(inv);
@@ -295,7 +343,7 @@ elseif intrvSize == 3
                 end
                 clearAllMemoizedCaches
             end
-            if temp >= (SampleSize)
+            if nSize >= (SampleSize)
                 stopLoop = true;
                 break;
             elseif inv >= MaxSize
@@ -310,9 +358,10 @@ elseif intrvSize == 3
     
     if exist('Result','var')
     else
-        Result = struct('Intervention', [], 'prdtMax', [], 'prdtMaxDiff', [],'prdtMin', [],'prdtMinDiff', [],'mutantBiomass1', [], 'mutantBiomass2', [], 'mutantAbundance', [],'invTypeMax', [],'RawAbd', [],'RawPrdt', [],'RawBm', []);
+        Result = struct('Intervention', [], 'prdtMax', [], 'prdtMaxDiff', [],'prdtMin', [],'prdtMinDiff', [],'totPrdtConc',[],'totPrdtBatchConc',[],'mutantBiomass1', [], 'mutantBiomass2', [], 'mutantAbundance', [],'invTypeMax', [],'RawAbd', [],'RawPrdt', [],'RawBm', []);   % changed: totPrdtBatchConc added
     end
     
+else
+  error('intrvSize must be 2 or 3');  
 end
-
 end
