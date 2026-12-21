@@ -4,21 +4,20 @@ function [sortedAuxotrophScore,sortedAuxotrophResults,runInfo] = FindAuxotroph(C
 
 % restore a saved state, or start a fresh unpredictable one
 if nargin >= 6 && ~isempty(rngState)
-    rng(rngState);                
+    rng(rngState);
 else
-    rng('shuffle');                
+    rng('shuffle');
 end
 
-runInfo.rngState     = rng;        
+runInfo.rngState     = rng;
 runInfo.matlabVersion = version;
-runInfo.date         = datestr(now);
 runInfo.Size         = Size;
 runInfo.Donor        = Donor;
 
 %%
 options.Products=[]; %to omit running FVA for product
 sortedAuxotrophScore =[]; sortedAuxotrophResults=[];
-
+solverToleranceReset = applySolverTolerance(options);
 for i=1:length(Community.infoCom.spName)
     Community.lb(nonzeros(Community.indCom.EXsp(:,i)))=-1000;
     Community.ub(nonzeros(Community.indCom.EXsp(:,i)))=1000;
@@ -43,9 +42,27 @@ if Donor>0
     singleLethals = Mono.rxns(find(grRatio < 0.01 ));
     
     %remove exchange reactions
-    excRxns = Mono.rxns(find(findExcRxns(Mono)==1));
-    transRxns = findTransRxns(Mono);
-    singleLethals = setdiff(singleLethals,[excRxns;transRxns]);
+    % exchange reactions
+    excRxns = Mono.rxns(findExcRxns(Mono) == 1);
+    
+    % transport reactions
+    transByMet = Mono.rxns(findTransportRxnsByMets(Mono));
+    transRxns  = union(findTransRxns(Mono), transByMet);
+    
+    % name-pattern backstop (species prefix is stripped only for community models)
+    stripped = Mono.rxns;
+    if isfield(Mono, 'infoCom') && isfield(Mono.infoCom, 'spAbbr')
+        for s = 1:numel(Mono.infoCom.spAbbr)
+            stripped = regexprep(stripped, ['^' Mono.infoCom.spAbbr{s} '_'], '');
+        end
+    end
+    byName = Mono.rxns(~cellfun(@isempty, regexp(stripped, '(tex|tpp|tppi|abcpp|ptspp|t\d+r?(pp)?)$', 'once')));
+    transRxns = union(transRxns, byName);
+    
+    % biomass and maintenance reactions are never targets
+    biomassAndMaintenance = [Mono.rxns(Mono.c == 1); Mono.rxns(endsWith(Mono.rxns, 'ATPM'))];
+    
+    singleLethals = setdiff(singleLethals, [excRxns; transRxns; biomassAndMaintenance]);
     
     %to find the genes rescued
     randIndices = randperm(length(singleLethals));
@@ -61,7 +78,7 @@ if Donor>0
             allResults = dFBAComFSEOF(KoRecepient, options);
             KoResult = compileComFSEOF(KoRecepient, pairedModelInfo, options, allResults);
             
-            if min(KoResult.abundance) > 0.105 && min(KoResult.biomass) > 0.105
+            if ~isempty(KoResult) && min(KoResult.abundance) > 0.105 && min(KoResult.biomass) > 0.105
                 temp = temp + 1;
                 AuxotrophScore(temp, 1) = singleLethals(i);
                 AuxotrophResults(temp) = KoResult;
@@ -83,7 +100,7 @@ if Donor>0
         end
         [~, sortIdx] = sort(cell2mat(AuxotrophScore(:,2)), 'descend');
         sortedAuxotrophScore = AuxotrophScore(sortIdx, :);
-        AuxotrophResults = rmfield(AuxotrophResults,{'prdtFVAMinConc1','prdtFVAMinConc2','totPrdtFVAMinConc','prdtFVAMaxConc1','prdtFVAMaxConc2','totPrdtFVAMaxConc','prdtID','prdtRxns','prdtMinConc1','prdtMinConc2','totPrdtMinConc','prdtMaxConc1','prdtMaxConc2','totPrdtMaxConc'});
+        AuxotrophResults = rmfield(AuxotrophResults, {'totPrdtFVAMinConc','totPrdtFVAMaxConc','totPrdtMinConc','totPrdtMaxConc','prdtConc','totPrdtConc'});
         sortedAuxotrophResults = AuxotrophResults(:,sortIdx);
     end
     
@@ -102,32 +119,33 @@ elseif Donor==0
     singleLethalsB = MonoB.rxns(find(grRatioB < 0.01 ));
     
     %remove exchange reactions
-    excRxnsA = MonoA.rxns(find(findExcRxns(MonoA)==1));
-    transRxnsA = findTransRxns(MonoA);
-    singleLethalsA = setdiff(singleLethalsA,[excRxnsA;transRxnsA]);
+    %% MonoA
+    singleLethalsABefore = singleLethalsA;                  % kept only for the check below
     
-    excRxnsB = MonoB.rxns(find(findExcRxns(MonoB)==1));
-    transRxnsB = findTransRxns(MonoB);
-    singleLethalsB = setdiff(singleLethalsB,[excRxnsB;transRxnsB]);
+    excRxnsA = MonoA.rxns(findExcRxns(MonoA) == 1);
     
-    j=1;
-    for i=1:length(singleLethalsA)
-        if contains(singleLethalsA{j},'tex')||contains(singleLethalsA{j},'tpp')
-            singleLethalsA(j)=[];
-            j=j-1;
-        end
-        j=j+1;
-    end
-
-    j=1;
-    for i=1:length(singleLethalsB)
-        if contains(singleLethalsB{j},'tex') || contains(singleLethalsB{j},'tpp')
-            singleLethalsB(j)=[];
-            j=j-1;
-        end
-        j=j+1;
-    end
+    transByMetA = MonoA.rxns(findTransportRxnsByMets(MonoA));
+    transRxnsA  = union(findTransRxns(MonoA), transByMetA);
+    byNameA     = MonoA.rxns(~cellfun(@isempty, regexp(MonoA.rxns, '(tex|tpp|tppi|abcpp|ptspp|t\d+r?(pp)?)$', 'once')));
+    transRxnsA  = union(transRxnsA, byNameA);
     
+    biomassMaintA = [MonoA.rxns(MonoA.c == 1); MonoA.rxns(endsWith(MonoA.rxns, 'ATPM'))];
+    
+    singleLethalsA = setdiff(singleLethalsA, [excRxnsA(:); transRxnsA(:); biomassMaintA(:)]);
+    
+    %% MonoB
+    singleLethalsBBefore = singleLethalsB;
+    
+    excRxnsB = MonoB.rxns(findExcRxns(MonoB) == 1);
+    
+    transByMetB = MonoB.rxns(findTransportRxnsByMets(MonoB));
+    transRxnsB  = union(findTransRxns(MonoB), transByMetB);
+    byNameB     = MonoB.rxns(~cellfun(@isempty, regexp(MonoB.rxns, '(tex|tpp|tppi|abcpp|ptspp|t\d+r?(pp)?)$', 'once')));
+    transRxnsB  = union(transRxnsB, byNameB);
+    
+    biomassMaintB = [MonoB.rxns(MonoB.c == 1); MonoB.rxns(endsWith(MonoB.rxns, 'ATPM'))];
+    
+    singleLethalsB = setdiff(singleLethalsB, [excRxnsB(:); transRxnsB(:); biomassMaintB(:)]);
     
     %to find the genes rescued
     temp=0; AuxotrophScore={};
@@ -147,7 +165,7 @@ elseif Donor==0
             allResults = dFBAComFSEOF(KoRecepient, options);
             KoResult = compileComFSEOF(KoRecepient, pairedModelInfo, options, allResults);
             
-            if min(KoResult.abundance) > 0.105 && min(KoResult.biomass) > 0.105
+            if ~isempty(KoResult) && min(KoResult.abundance) > 0.105 && min(KoResult.biomass) > 0.105
                 temp = temp + 1;
                 AuxotrophScore{temp, 1} = {singleLethalsA{i}, singleLethalsB{j}};
                 AuxotrophResults(temp) = KoResult;
@@ -169,12 +187,10 @@ elseif Donor==0
         end
         [~, sortIdx] = sort(cell2mat(AuxotrophScore(:,2)), 'descend');
         sortedAuxotrophScore = AuxotrophScore(sortIdx, :);
-        AuxotrophResults = rmfield(AuxotrophResults, {'prdtFVAMinConc1', 'prdtFVAMinConc2', 'totPrdtFVAMinConc', ...
-            'prdtFVAMaxConc1', 'prdtFVAMaxConc2', 'totPrdtFVAMaxConc', 'prdtID', 'prdtRxns', ...
-            'prdtMinConc1', 'prdtMinConc2', 'totPrdtMinConc', 'prdtMaxConc1', 'prdtMaxConc2', 'totPrdtMaxConc'});
+        AuxotrophResults = rmfield(AuxotrophResults, {'totPrdtFVAMinConc','totPrdtFVAMaxConc','totPrdtMinConc','totPrdtMaxConc','prdtConc','totPrdtConc'});
         sortedAuxotrophResults = AuxotrophResults(:, sortIdx);
     end
 end
-runInfo.nCandidatesTried = k;      
-runInfo.nFound = temp;             
+runInfo.nCandidatesTried = k;
+runInfo.nFound = temp;
 end
