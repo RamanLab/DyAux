@@ -1,4 +1,6 @@
-%% modified from the createCommModel function
+% NOTE: the species-community exchange reactions enter the [u] balance with coefficient 1 here (unweighted).
+% The dynamic simulations (dFBAComFSEOF) replace these coefficients at every time step by the biomass
+% share of each species, so that the community exchange flux is per gDW of total biomass.
 function [modelCom,infoCom,indCom, msg] = createCommModels(modelCell, options)
 %Create a community COBRA model. The model has an extra compartment [u]
 %for inter-organism and community exchange, i.e.,
@@ -616,16 +618,7 @@ else
             end
             modelCom.metFormulas{row + j} = metForm;
             metNameJ = unique(metNameJ);
-            %remove those are contained totally in another name
-            %             k = 1;
-            %             while k <= numel(metNameJ)
-            %                 if any(cellfun(@(x) ~isempty(strfind(x, lower(metNameJ{k}))), lower(metNameJ([1:k-1 k+1:end]))))
-            %                     %if totally contained, delete it
-            %                     metNameJ(k) = [];
-            %                 else
-            %                     k = k + 1;
-            %                 end
-            %             end
+            
             metNameLength = cellfun(@length,metNameJ);
             if ~isempty(metNameLength)
                 metNameJ = metNameJ(metNameLength > 0);
@@ -642,21 +635,6 @@ else
             for kF = 1:numel(metField)
                 modelCom.(metField{kF})(row + j) = modelCom.(metField{kF})(metEUid);
             end
-            
-            %             for k = 1:nSp
-            %                 if modelCom.EXsp(j,k) > 0
-            %                     metEUid = modelCom.S(:,modelCom.EXsp(j,k)) ~= 0;
-            %                     metEUid(row + j) = false;
-            %                     metNameId(k) = find(metEUid, 1);
-            %                     metNameLength(k) = length(modelCom.metNames{metNameId(k)});
-            %                 end
-            %             end
-            %             [maxLength, maxLengthId] = max(metNameLength);
-            %             if maxLength > 0
-            %                 modelCom.metNames{row + j} = modelCom.metNames{metNameId(maxLengthId)};
-            %             else
-            %                 modelCom.metNames{row + j} = modelCom.mets{row + j};
-            %             end
         end
     end
 end
