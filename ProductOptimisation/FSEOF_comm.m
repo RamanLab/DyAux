@@ -1,11 +1,25 @@
 %FSEOF
 function [FluxMatrix, IncFlux, DecFlux] = FSEOF_comm (model,pairedModelInfo,TargetRxn,eliListInc,eliListDec,options)
+solverToleranceReset = applySolverTolerance(options);
+
+options.runProductFVA = false;      % FSEOF uses only the fluxes
+options.Products = TargetRxn;       % track only the product under study
 
 allResults = dFBAComFSEOF(model,options); 
 CommunityResults = compileComFSEOF(model,pairedModelInfo,options,allResults);
 
 %to change objective of model
 modelPrdt=model;
+
+% as dFBAComFSEOF does at every step, so the static maximum is on the same basis
+initialBiomassTotal = sum(options.initBiomass);
+for speciesIndex = 1:length(options.initBiomass)
+    hasExchange = modelPrdt.indCom.EXsp(:,speciesIndex) > 0;
+    exchangeRows = modelPrdt.indCom.Mcom(hasExchange);
+    exchangeCols = modelPrdt.indCom.EXsp(hasExchange,speciesIndex);
+    modelPrdt.S(sub2ind(size(modelPrdt.S),exchangeRows,exchangeCols)) = options.initBiomass(speciesIndex)/initialBiomassTotal;
+end
+
 TargetRxn1 = strcat(pairedModelInfo{1,2},'_',TargetRxn);
 TargetRxn2 = strcat(pairedModelInfo{1,4},'_',TargetRxn);
 modelPrdt.infoCom.spBm(:,:) = [TargetRxn1,TargetRxn2];
@@ -33,13 +47,15 @@ end
 %% Setup of flux matrix
 steps = randperm(10);
 FluxMatrix = zeros(length(model.rxns),length(steps)+1);
-if size(CommunityResults.solnarr,1) == size(FluxMatrix,1)
+IncFlux = [];
+DecFlux = [];
+if isstruct(CommunityResults) && isfield(CommunityResults,'soln_arr') && size(CommunityResults.soln_arr,1) == size(FluxMatrix,1)
     FluxMatrix(:,1) = CommunityResults.soln_arr;
 else
     FluxMatrix(:,1) = NaN;
+    fprintf('baseline community rejected by compileComFSEOF: no targets for %s\n', char(TargetRxn));
+    return          % without a baseline no target can be selected, so the 10 enforced runs would be wasted
 end
-IncFlux = [];
-DecFlux = [];
 
 %% Enforcing flux
 if Vmaxprdt>=1e-4
