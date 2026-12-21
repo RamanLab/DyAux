@@ -1,9 +1,14 @@
 %% assigns the medium bound according to the input medium
-function newModel = setMediumCom(model,mediumMets,initMedium)
+function newModel = setMediumCom(model,options)
+
+mediumMets = options.mediumMets;
+initMedium = options.initMedium;
+Vmax = options.Vmax;
+Km = options.Km;
 
 model_old = model;
 mediumRxns = intersect(model.indCom.EXcom,find(ismember(model.rxns,findRxnsFromMets(model,mediumMets))));
-[~,~,index] = intersect(erase(model.rxns(mediumRxns),'EX_'),mediumMets);
+[~,mediumRxnPosition,index] = intersect(erase(model.rxns(mediumRxns),'EX_'),mediumMets);
 
 %Set UB for all mets
 model.ub(model.indCom.EXcom) = 1000; % Unconstrain upper bounds on all exchange reactions except noSecreteMets
@@ -12,8 +17,13 @@ model.ub(intersect(model.indCom.EXcom,find(ismember(model.rxns,findRxnsFromMets(
 
 %Set LB for all mets
 model.lb(model.indCom.EXcom) = 0;
-for i = 1:length(mediumRxns)
-    model.lb(mediumRxns(i)) = -initMedium(index(i));
+initConcentration = initMedium(index);
+
+uptakeRatePerOrganism = Vmax(index,:).*initConcentration./(Km(index,:) + initConcentration);
+maxUptakeRate = max(uptakeRatePerOrganism,[],2);   % mmol/gDW/h
+
+for i = 1:length(index)
+    model.lb(mediumRxns(mediumRxnPosition(i))) = -maxUptakeRate(i);
 end
 
 newModel = model;
