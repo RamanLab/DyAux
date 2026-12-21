@@ -1,17 +1,49 @@
-function [Result]=testresults(model,pairedModelInfo,options,testRxns,var)
+function [Result,runInfo]=testresults(model,pairedModelInfo,options,testRxns,invType,rngState)
+
+% rngState (optional): a state saved from an earlier run, to reproduce it exactly
+
+% restore a saved state, or start a fresh unpredictable one
+if nargin >= 6 && ~isempty(rngState)
+    rng(rngState);
+else
+    rng('shuffle');
+end
+
+runInfo.rngState     = rng;
+runInfo.matlabVersion = version;
+runInfo.intrvSize = invType;  
+runInfo.targets = testRxns;
+solverToleranceReset = applySolverTolerance(options);    
+
+% the scoring uses the batch FVA amounts, so the FVA must not be switched off
+if isfield(options,'runProductFVA') && ~options.runProductFVA
+    error('testresults:needsFVA','options.runProductFVA must be true: the scoring uses the batch FVA amounts.');
+end
 
 %wild type FBA solutions
 CommunityResultRaw = dFBAComFSEOF(model,options);
 CommunityResultWT = compileComFSEOF(model,pairedModelInfo,options,CommunityResultRaw);
-[prdtMax, prdtMin, prdtMaxDiff, prdtMinDiff] = deal(zeros(length(testRxns),1));
+% added: a rejected community is returned as {} and cannot be used as the reference
+if ~(isstruct(CommunityResultWT) && isfield(CommunityResultWT,'totPrdtBatchMaxConc'))
+    error('testresults:wildTypeRejected','The wild type was rejected by compileComFSEOF (no stationary phase, or a species below the cutoff), so the interventions cannot be compared with it.');
+end
+% added: the wild-type reference for the report, columns are batch min (obligatory), realised amount, batch max (capacity)
+runInfo.wildTypeBatch = [CommunityResultWT.totPrdtBatchMinConc, CommunityResultWT.totPrdtBatchConc, CommunityResultWT.totPrdtBatchMaxConc];
+
+[prdtMax, prdtMin, prdtMaxDiff, prdtMinDiff,totPrdtConc] = deal(zeros(length(testRxns),1));
+totPrdtBatchConc = zeros(length(testRxns),1);              % added
 [biomass1,biomass2,abundance] = deal(cell(1,length(testRxns)));
-MinMetWT = CommunityResultWT.totPrdtMinConc;
-MaxMetWT = CommunityResultWT.totPrdtMaxConc;
+% changed: scoring now uses the batch amounts (summed over the whole run), not the mean of the last five per-step amounts
+MinMetWT = CommunityResultWT.totPrdtBatchMinConc;
+MaxMetWT = CommunityResultWT.totPrdtBatchMaxConc;
+% added: smallest batch amount (mmol/L) for an intervention to count. 0.01 is the old value, set for per-step amounts: see notes
+batchThreshold = 0.01;
+minTolerance = 1e-5;
 
 for i=1:length(testRxns)
     
     %for amplification targets set value to maxflux
-    if strcmp(var,'amp')
+    if strcmp(invType,'amp')
         index = find(strcmp(model.rxns,testRxns(i)));
         %to change objective of model
         modelMut=model;
@@ -32,44 +64,53 @@ for i=1:length(testRxns)
             TestResultRaw = []; TestResult = [];
         end
         if ~isempty(TestResult)
-            prdtMax(i) = TestResult.totPrdtMaxConc;
-            prdtMin(i) = TestResult.totPrdtMinConc;
-            prdtMaxDiff(i) = TestResult.totPrdtMaxConc - CommunityResultWT.totPrdtMaxConc;
-            prdtMinDiff(i) = TestResult.totPrdtMinConc - CommunityResultWT.totPrdtMinConc;
+            prdtMax(i) = TestResult.totPrdtBatchMaxConc;                                   % changed: batch capacity
+            prdtMin(i) = TestResult.totPrdtBatchMinConc;                                   % changed: batch obligatory amount
+            prdtMaxDiff(i) = TestResult.totPrdtBatchMaxConc - CommunityResultWT.totPrdtBatchMaxConc;
+            prdtMinDiff(i) = TestResult.totPrdtBatchMinConc - CommunityResultWT.totPrdtBatchMinConc;
+            totPrdtConc(i) = TestResult.totPrdtConc;
+            totPrdtBatchConc(i) = TestResult.totPrdtBatchConc;                             % added: realised amount over the batch
             biomass1{i} = TestResult.biomass(1);
             biomass2{i} = TestResult.biomass(2);
             abundance{i} = TestResult.abundance;
         end
         %for knockout targets set value to zero
-    elseif strcmp(var,'ko')
+    elseif strcmp(invType,'ko')
         modeltest = changeRxnBounds(model,testRxns(i),0,'b');
         TestResultRaw = dFBAComFSEOF(modeltest,options);
         TestResult = compileComFSEOF(modeltest,pairedModelInfo,options,TestResultRaw);
         if ~isempty(TestResult)
-            prdtMax(i) = TestResult.totPrdtMaxConc;
-            prdtMin(i) = TestResult.totPrdtMinConc;
-            prdtMaxDiff(i) = TestResult.totPrdtMaxConc - CommunityResultWT.totPrdtMaxConc;
-            prdtMinDiff(i) = TestResult.totPrdtMinConc - CommunityResultWT.totPrdtMinConc;
+            prdtMax(i) = TestResult.totPrdtBatchMaxConc;                                   % changed: batch capacity
+            prdtMin(i) = TestResult.totPrdtBatchMinConc;                                   % changed: batch obligatory amount
+            prdtMaxDiff(i) = TestResult.totPrdtBatchMaxConc - CommunityResultWT.totPrdtBatchMaxConc;
+            prdtMinDiff(i) = TestResult.totPrdtBatchMinConc - CommunityResultWT.totPrdtBatchMinConc;
+            totPrdtConc(i) = TestResult.totPrdtConc;
+            totPrdtBatchConc(i) = TestResult.totPrdtBatchConc;                             % added: realised amount over the batch
             biomass1{i} = TestResult.biomass(1);
             biomass2{i} = TestResult.biomass(2);
             abundance{i} = TestResult.abundance;
         end
+    else
+       error('invType must be ''amp'' or ''ko''') 
     end
 end
 
 %choose targets with non-zero flux improvement
 temp=0;
 for i=1:length(testRxns)
-    condMax = (prdtMax(i) > 0.01) && (prdtMax(i) > MaxMetWT + 0.05*abs(MaxMetWT));
-    condMin = (prdtMin(i) > 0.01) && (prdtMin(i) > MinMetWT + 0.05*abs(MinMetWT));
+    condMax = (prdtMax(i) > batchThreshold) && (prdtMax(i) > MaxMetWT + 0.05*abs(MaxMetWT));   % changed: threshold is now a named variable
+    condMin = (prdtMin(i) > batchThreshold) && (prdtMin(i) > MinMetWT + 0.05*abs(MinMetWT));
     condAbd = all(abundance{i} > (options.abdCutoff/100));
+    condNoConsumption = prdtMin(i) >= -minTolerance;     
     
-    if (condMax || condMin) && condAbd
+    if (condMax || condMin) && condAbd && condNoConsumption
         temp=temp+1;
         Result.Intervention{temp} = testRxns(i);
         
-        Result.prdtMax(temp) = prdtMax(i);
-        Result.prdtMin(temp) = prdtMin(i);
+        Result.totPrdtConc(temp) = totPrdtConc(i);
+        Result.totPrdtBatchConc(temp) = totPrdtBatchConc(i);     % added: realised amount accumulated over the batch
+        Result.prdtMax(temp) = prdtMax(i);                       % batch capacity (sum of the per-step FVA maxima)
+        Result.prdtMin(temp) = prdtMin(i);                       % batch obligatory amount (sum of the per-step FVA minima)
         
         Result.prdtMaxDiff(temp) = prdtMaxDiff(i);
         Result.prdtMinDiff(temp) = prdtMinDiff(i);
@@ -83,18 +124,16 @@ for i=1:length(testRxns)
         Result.RawBm(temp) = (biomass1{i} + biomass2{i}) / sum(CommunityResultWT.biomass);
     end
     
-    if exist('Result','var')
-    else
-        Result = struct('Intervention', [], 'prdtMax', [], 'prdtMaxDiff', [],'prdtMin', [],'prdtMinDiff', [],'mutantBiomass1', [], 'mutantBiomass2', [], 'mutantAbundance', [],'invTypeMax', [],'RawAbd', [],'RawPrdt', [],'RawBm', []);
-    end
-    
 end
 
-
-if strcmp(var,'amp') && exist('Result','var')
-    Result.invTypeMax = repmat({'A'}, 1, length(Result.Intervention));
-elseif exist('Result','var')
-    Result.invTypeMax = repmat({'K'}, 1, length(Result.Intervention));
+if exist('Result','var')
+    if strcmp(invType,'amp')
+        Result.invTypeMax = repmat({'A'}, 1, length(Result.Intervention));
+    elseif strcmp(invType,'ko')
+        Result.invTypeMax = repmat({'K'}, 1, length(Result.Intervention));
+    end
+else
+    Result = struct('Intervention', [], 'prdtMax', [], 'prdtMaxDiff', [],'prdtMin', [],'prdtMinDiff',[],'totPrdtConc', [],'totPrdtBatchConc', [],'mutantBiomass1', [], 'mutantBiomass2', [], 'mutantAbundance', [],'invTypeMax', [],'RawAbd', [],'RawPrdt', [],'RawBm', []);
 end
 
 end
